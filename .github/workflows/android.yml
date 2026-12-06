@@ -76,7 +76,7 @@ jobs:
           # build only the lightweight variant (no naive outbound) for arm64
           sed -i '/Build main variant/,/}, bindTarget)/d' cmd/internal/build_libbox/main.go
           go run ./cmd/internal/build_libbox -target android -platform android/arm64
-          AAR=$(ls libbox-legacy.aar libbox.aar 2>/dev/null | head -1)
+          AAR=libbox-legacy.aar
           echo "built: $AAR"
           cp "$AAR" "$GITHUB_WORKSPACE/libbox.aar"
 
