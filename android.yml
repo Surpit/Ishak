@@ -1,0 +1,146 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ishak-android.zip"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-build
+  cancel-in-progress: true
+
+env:
+  SING_BOX_VERSION: "1.13.21"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the project
+        run: |
+          if [ ! -f ishak-android.zip ]; then
+            echo "::error::Файл ishak-android.zip не найден в корне репозитория. Загрузите его (Add file -> Upload files)."
+            exit 1
+          fi
+          mkdir -p proj
+          unzip -q ishak-android.zip -d proj
+          ls proj
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Set up Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          ls "$ANDROID_HOME/licenses"
+
+      - name: Cache libbox
+        id: libbox-cache
+        uses: actions/cache@v4
+        with:
+          path: libbox.aar
+          key: libbox-${{ env.SING_BOX_VERSION }}-arm64-frag-v2
+
+      - name: Build libbox (sing-box core for Android)
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch "v${SING_BOX_VERSION}" https://github.com/SagerNet/sing-box core
+          cd core
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
+          go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.12
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          # build only the lightweight variant (no naive outbound) for arm64
+          sed -i '/Build main variant/,/}, bindTarget)/d' cmd/internal/build_libbox/main.go
+          # let the Reality client split its ClientHello into TCP segments (DPI bypass)
+          python3 - <<'PYEOF'
+          import re
+          p = "common/tls/reality_client.go"
+          s = open(p).read()
+          s = s.replace('"github.com/sagernet/sing-box/adapter"\n', '"github.com/sagernet/sing-box/adapter"\n\t"github.com/sagernet/sing-box/common/tlsfragment"\n', 1)
+          marker = "func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {\n"
+          assert marker in s
+          s = s.replace(marker, marker + "\tif e.uClient.fragment || e.uClient.recordFragment {\n\t\tconn = tf.NewConn(conn, e.ctx, e.uClient.fragment, e.uClient.recordFragment, e.uClient.fragmentFallbackDelay)\n\t}\n", 1)
+          open(p, "w").write(s)
+          PYEOF
+          grep -n "tf.NewConn" common/tls/reality_client.go
+          go run ./cmd/internal/build_libbox -target android -platform android/arm64
+          AAR=libbox-legacy.aar
+          echo "built: $AAR"
+          cp "$AAR" "$GITHUB_WORKSPACE/libbox.aar"
+
+      - name: Add libbox and country flags to the project
+        run: |
+          set -euxo pipefail
+          mkdir -p proj/app/libs proj/app/src/main/assets/flags
+          cp libbox.aar proj/app/libs/libbox.aar
+          npm pack flag-icons@7.2.3 --silent
+          tar -xzf flag-icons-*.tgz
+          cp package/flags/4x3/*.svg proj/app/src/main/assets/flags/
+          echo "flags: $(ls proj/app/src/main/assets/flags | wc -l)"
+
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: ishak-signing-key-v1
+
+      - name: Create signing key if missing
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Build APK
+        working-directory: proj
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          cp proj/app/build/outputs/apk/release/app-release.apk Ishak.apk
+          ls -la Ishak.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ishak-android
+          path: Ishak.apk
+
+      - name: Publish release with the APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: Ishak for Android
+          body: |
+            Ishak.apk: скачайте файл ниже и установите на телефон.
+            Сборка от ${{ github.run_started_at }}.
+          files: Ishak.apk
